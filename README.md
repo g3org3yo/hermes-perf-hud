@@ -1,5 +1,7 @@
 # Hermes Perf HUD
 
+[![release](https://img.shields.io/github/v/release/g3org3yo/hermes-perf-hud?label=download)](https://github.com/g3org3yo/hermes-perf-hud/releases/latest)
+
 A performance HUD for the [Hermes Agent](https://hermes-agent.nousresearch.com/docs)
 desktop app: a status-bar chip that shows what the current turn is actually
 costing, and a popover with the full picture — throughput, time to first token,
