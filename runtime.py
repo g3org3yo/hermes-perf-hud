@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     # "tps" | "tps_ttft" | "calls" -- what the status-bar chip shows at rest.
     "chip_metric": "tps",
     "chip_enabled": True,
+    "plan_dashboard_enabled": True,
     "history_enabled": True,
     "history_max_sessions": 50,
     "poll_ms": 5000,

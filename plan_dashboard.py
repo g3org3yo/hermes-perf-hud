@@ -19,39 +19,74 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 
 MAX_HISTORY = 40
+MAX_SESSION_CACHE = 512
+SESSION_CACHE_TTL_S = 60.0
+ACTIVE_STALE_SECONDS = 1800.0
+WRITER_COMPACT_AFTER_S = 3600.0
+WRITER_COMPACT_MIN_FILES = 4
 MIN_DECODE_SECONDS = 0.25
 STORE_MODULE = "hermes_perf_hud_plan_dashboard"
+_SESSION_CACHE_LOCK = threading.Lock()
 _SESSION_CACHE: dict[str, tuple[float, dict]] = {}
 
 
-def session_metadata(session_id: str, platform: str = "") -> dict:
+def _infer_hermes_home(data_dir: Optional[Path] = None) -> Optional[Path]:
+    if data_dir is not None:
+        resolved = Path(data_dir)
+        # Standard layout: <HERMES_HOME>/plugin-data/<plugin-dir>/
+        if resolved.parent.name == "plugin-data":
+            candidate = resolved.parent.parent
+            if (candidate / "state.db").exists():
+                return candidate
+    env_home = os.environ.get("HERMES_HOME")
+    if env_home:
+        return Path(env_home)
+    return None
+
+
+def session_metadata(
+    session_id: str,
+    platform: str = "",
+    *,
+    hermes_home: Optional[Path] = None,
+) -> dict:
     """Resolve a session title/channel read-only; fall back to the public ID."""
     if not session_id:
         return {"session_id": "", "session_name": "", "session_channel": platform}
     now = time.time()
-    cached = _SESSION_CACHE.get(session_id)
-    if cached and now - cached[0] < 60:
-        return dict(cached[1])
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(session_id)
+        if cached and now - cached[0] < SESSION_CACHE_TTL_S:
+            return dict(cached[1])
     result = {"session_id": session_id, "session_name": session_id,
               "session_channel": platform}
-    home = os.environ.get("HERMES_HOME")
+    home = hermes_home or _infer_hermes_home()
     if home:
         db = Path(home) / "state.db"
-        try:
-            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        if db.exists():
             try:
-                row = con.execute(
-                    "SELECT title, display_name, source FROM sessions WHERE id = ?",
-                    (session_id,),
-                ).fetchone()
-            finally:
-                con.close()
-            if row:
-                result["session_name"] = str(row[0] or row[1] or session_id)
-                result["session_channel"] = str(row[2] or platform)
-        except (sqlite3.Error, OSError):
-            pass
-    _SESSION_CACHE[session_id] = (now, dict(result))
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                try:
+                    row = con.execute(
+                        "SELECT title, display_name, source FROM sessions WHERE id = ?",
+                        (session_id,),
+                    ).fetchone()
+                finally:
+                    con.close()
+                if row:
+                    result["session_name"] = str(row[0] or row[1] or session_id)
+                    result["session_channel"] = str(row[2] or platform)
+            except (sqlite3.Error, OSError):
+                pass
+    with _SESSION_CACHE_LOCK:
+        if len(_SESSION_CACHE) >= MAX_SESSION_CACHE:
+            expired = [k for k, (ts, _) in _SESSION_CACHE.items() if now - ts >= SESSION_CACHE_TTL_S]
+            for k in expired:
+                _SESSION_CACHE.pop(k, None)
+            while len(_SESSION_CACHE) >= MAX_SESSION_CACHE:
+                oldest = min(_SESSION_CACHE.items(), key=lambda item: item[1][0])[0]
+                _SESSION_CACHE.pop(oldest, None)
+        _SESSION_CACHE[session_id] = (now, dict(result))
     return result
 
 
@@ -137,15 +172,23 @@ class PlanDashboard:
     """One process's writer plus a merged, read-only view of all local writers."""
 
     def __init__(self, data_dir: Path, *, pid: Optional[int] = None,
-                 session_resolver=None) -> None:
+                 session_resolver=None, hermes_home: Optional[Path] = None) -> None:
         self.root = Path(data_dir) / "plan-dashboard"
         self.state_file = self.root / f"state-{pid or os.getpid()}.json"
-        self._session_resolver = session_resolver or session_metadata
+        self.archive_file = self.root / "archive.json"
+        self._hermes_home = hermes_home if hermes_home is not None else _infer_hermes_home(Path(data_dir))
+        if session_resolver is not None:
+            self._session_resolver = session_resolver
+        else:
+            self._session_resolver = lambda sid, platform="": session_metadata(
+                sid, platform, hermes_home=self._hermes_home
+            )
         self._lock = threading.RLock()
         self._routes: dict[str, dict] = {}
         self._active: dict[str, dict] = {}
         self._loaded = False
         self._last_write = 0.0
+        self._last_compact = 0.0
 
     def _load_locked(self) -> None:
         if self._loaded:
@@ -166,11 +209,20 @@ class PlanDashboard:
             route["last"] = route["history"][-1] if route["history"] else None
             self._routes[key] = route
 
+    def _prune_stale_active_locked(self, now: float) -> None:
+        stale = [
+            k for k, v in self._active.items()
+            if _number(v.get("recorded_at"), now) < now - ACTIVE_STALE_SECONDS
+        ]
+        for k in stale:
+            self._active.pop(k, None)
+
     def _write_locked(self, *, force: bool = False) -> None:
         now = time.time()
         if not force and now - self._last_write < 0.45:
             return
         self._last_write = now
+        self._prune_stale_active_locked(now)
         self.root.mkdir(parents=True, exist_ok=True)
         payload = {"version": 1, "updated_at": now, "routes": self._routes, "active": self._active}
         tmp = self.state_file.with_suffix(".tmp")
@@ -196,6 +248,7 @@ class PlanDashboard:
         base_url = str(event.get("base_url") or "")
         provider = str(event.get("provider") or "")
         key = _event_key(event)
+        now = time.time()
         with self._lock:
             self._load_locked()
             self._active[key] = {
@@ -207,7 +260,8 @@ class PlanDashboard:
                 "base_url": base_url, "provider": provider,
                 "platform": str(event.get("platform") or event.get("surface") or ""),
                 "task": str(event.get("aux_task") or "main"),
-                "started_at": _number(event.get("started_at"), time.time()),
+                "started_at": _number(event.get("started_at"), now),
+                "recorded_at": now,
                 "first_delta_at": None, "last_delta_at": None,
                 "chars": 0, "deltas": 0, "events": [],
             }
@@ -230,7 +284,8 @@ class PlanDashboard:
                     "request_id": "", "model": model,
                     "channel": channel_for("", provider), "base_url": "", "provider": provider,
                     "platform": str(event.get("surface") or ""), "task": "main",
-                    "started_at": now, "first_delta_at": None, "last_delta_at": None,
+                    "started_at": now, "recorded_at": now,
+                    "first_delta_at": None, "last_delta_at": None,
                     "chars": 0, "deltas": 0, "events": [],
                 }
                 self._active[key] = active
@@ -350,14 +405,108 @@ class PlanDashboard:
                     self._active.pop(alias, None)
             self._write_locked(force=True)
 
+    @staticmethod
+    def _merge_routes_into(routes: dict[str, dict], source_routes: dict) -> None:
+        for key, value in (source_routes or {}).items():
+            if not isinstance(value, dict):
+                continue
+            route = routes.setdefault(key, {
+                "model": value.get("model"), "channel": value.get("channel"),
+                "provider": value.get("provider"), "base_url": value.get("base_url"),
+                "history": [], "ratio": 0.5, "ratio_samples": 0,
+            })
+            samples = int(_number(value.get("ratio_samples")))
+            if samples > 0:
+                total = int(route["ratio_samples"]) + samples
+                route["ratio"] = (route["ratio"] * route["ratio_samples"] +
+                                  _number(value.get("ratio"), 0.5) * samples) / total
+                route["ratio_samples"] = total
+            route["history"].extend(r for r in (value.get("history") or []) if isinstance(r, dict))
+
+    @staticmethod
+    def _finalize_routes(routes: dict[str, dict]) -> None:
+        for route in routes.values():
+            unique = {_record_identity(record): record for record in route["history"]}
+            route["history"] = sorted(unique.values(), key=lambda r: _number(r.get("ts")))[-MAX_HISTORY:]
+            route["last"] = route["history"][-1] if route["history"] else None
+
+    def _compact_stale_writers(self, files: list[Path], now: float) -> list[Path]:
+        if len(files) <= WRITER_COMPACT_MIN_FILES or now - self._last_compact < 60.0:
+            return files
+        with self._lock:
+            if now - self._last_compact < 60.0:
+                return files
+            self._last_compact = now
+            stale_paths: list[Path] = []
+            stale_payloads: list[dict] = []
+            kept: list[Path] = []
+            for path in files:
+                if path == self.state_file:
+                    kept.append(path)
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    stamp = _number(data.get("updated_at"), path.stat().st_mtime)
+                except (json.JSONDecodeError, OSError, TypeError):
+                    kept.append(path)
+                    continue
+                has_live = any(
+                    _number(v.get("started_at"), 0.0) >= now - ACTIVE_STALE_SECONDS
+                    for v in (data.get("active") or {}).values()
+                    if isinstance(v, dict)
+                )
+                if not has_live and now - stamp >= WRITER_COMPACT_AFTER_S:
+                    stale_paths.append(path)
+                    stale_payloads.append(data)
+                else:
+                    kept.append(path)
+            if not stale_paths:
+                return files
+            archived: dict[str, dict] = {}
+            if self.archive_file.exists():
+                try:
+                    prev = json.loads(self.archive_file.read_text(encoding="utf-8"))
+                    self._merge_routes_into(archived, prev.get("routes") or {})
+                except (json.JSONDecodeError, OSError, TypeError):
+                    pass
+            for data in stale_payloads:
+                self._merge_routes_into(archived, data.get("routes") or {})
+            self._finalize_routes(archived)
+            try:
+                self.root.mkdir(parents=True, exist_ok=True)
+                tmp = self.archive_file.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"version": 1, "updated_at": now, "routes": archived},
+                               ensure_ascii=False, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, self.archive_file)
+                for path in stale_paths:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        kept.append(path)
+            except OSError:
+                return files
+            return kept
+
     def _merged(self) -> dict:
         routes: dict[str, dict] = {}
         active: dict[str, dict] = {}
         latest = None
+        now = time.time()
         try:
             files = list(self.root.glob("state-*.json"))
         except OSError:
             files = []
+        files = self._compact_stale_writers(files, now)
+        if self.archive_file.exists():
+            try:
+                archived = json.loads(self.archive_file.read_text(encoding="utf-8"))
+                self._merge_routes_into(routes, archived.get("routes") or {})
+                latest = _number(archived.get("updated_at"), self.archive_file.stat().st_mtime)
+            except (json.JSONDecodeError, OSError, TypeError):
+                pass
         for path in files:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -373,25 +522,8 @@ class PlanDashboard:
                 old = (previous or {}).get("last_delta_at") or (previous or {}).get("started_at") or 0
                 if previous is None or stamp >= old:
                     active[identity] = value
-            for key, value in (data.get("routes") or {}).items():
-                if not isinstance(value, dict):
-                    continue
-                route = routes.setdefault(key, {
-                    "model": value.get("model"), "channel": value.get("channel"),
-                    "provider": value.get("provider"), "base_url": value.get("base_url"),
-                    "history": [], "ratio": 0.5, "ratio_samples": 0,
-                })
-                samples = int(_number(value.get("ratio_samples")))
-                if samples > 0:
-                    total = int(route["ratio_samples"]) + samples
-                    route["ratio"] = (route["ratio"] * route["ratio_samples"] +
-                                      _number(value.get("ratio"), 0.5) * samples) / total
-                    route["ratio_samples"] = total
-                route["history"].extend(r for r in (value.get("history") or []) if isinstance(r, dict))
-        for route in routes.values():
-            unique = {_record_identity(record): record for record in route["history"]}
-            route["history"] = sorted(unique.values(), key=lambda r: _number(r.get("ts")))[-MAX_HISTORY:]
-            route["last"] = route["history"][-1] if route["history"] else None
+            self._merge_routes_into(routes, data.get("routes") or {})
+        self._finalize_routes(routes)
         return {"routes": routes, "active": active, "updated_at": latest, "writers": len(files)}
 
 
@@ -495,9 +627,12 @@ def public_snapshot(raw: dict, now: Optional[float] = None) -> dict:
         key = f"{active.get('channel') or 'Other'}|{active.get('model') or 'unknown'}"
         ratio = _number((raw_routes.get(key) or {}).get("ratio"), 0.5)
         active_by_route.setdefault(key, []).append(_public_active(active, ratio, now))
-    routes = []
-    for key, route in raw_routes.items():
-        history = route.get("history") or []
+    routes: list[dict[str, Any]] = []
+    for key in sorted(set(raw_routes) | set(active_by_route)):
+        route: dict[str, Any] = raw_routes.get(key) or {}
+        active_items = active_by_route.get(key, [])
+        first_active = active_items[0] if active_items else {}
+        history: list[dict[str, Any]] = list(route.get("history") or [])
         recent = history[-10:]
         input_tokens = _token_sum(history, "input_tokens")
         cache_read = _token_sum(history, "cache_read_tokens")
@@ -506,9 +641,12 @@ def public_snapshot(raw: dict, now: Optional[float] = None) -> dict:
         denominator = (input_tokens or 0) + (cache_read or 0)
         ttft = [float(r["ttft_s"]) for r in recent if r.get("ttft_s") is not None]
         routes.append({
-            "id": key, "model": route.get("model"), "channel": route.get("channel"),
-            "provider": route.get("provider"), "base_url": route.get("base_url"),
-            "last": route.get("last"), "active": active_by_route.get(key, []),
+            "id": key,
+            "model": route.get("model") or first_active.get("model") or "unknown",
+            "channel": route.get("channel") or first_active.get("channel") or "Other",
+            "provider": route.get("provider") or first_active.get("provider") or "",
+            "base_url": route.get("base_url") or "",
+            "last": route.get("last"), "active": active_items,
             "avg_decode_tps": _weighted_rate(recent, "decode_tps", "stream_duration_s"),
             "avg_total_tps": _weighted_rate(recent, "total_tps", "duration_s"),
             "median_ttft_s": statistics.median(ttft) if ttft else None,
@@ -536,13 +674,19 @@ def public_snapshot(raw: dict, now: Optional[float] = None) -> dict:
 
 _store: Optional[PlanDashboard] = None
 _store_lock = threading.Lock()
+_config_get = lambda key, default=None: default  # noqa: E731
 
 
 def configure(ctx: Any) -> None:
-    global _store
+    global _store, _config_get
     data_dir = Path(getattr(ctx.state, "data_dir"))
     with _store_lock:
+        _config_get = getattr(ctx, "get_config", _config_get)
         _store = PlanDashboard(data_dir)
+
+
+def is_enabled() -> bool:
+    return bool(_config_get("plan_dashboard_enabled", True))
 
 
 def current() -> Optional[PlanDashboard]:
@@ -550,49 +694,55 @@ def current() -> Optional[PlanDashboard]:
 
 
 def on_pre_api(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.pre(event)
 
 
 def on_post_api(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.post(event)
 
 
 def on_api_error(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.error(event)
 
 
 def on_stream_start(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.stream(event, "start")
 
 
 def on_stream_delta(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.stream(event, "delta")
 
 
 def on_stream_end(**event: Any) -> None:
-    if _store is not None:
+    if _store is not None and is_enabled():
         _store.stream(event, "end")
 
 
 def snapshot() -> dict:
-    if _store is None:
+    if _store is None or not is_enabled():
         return public_snapshot({"routes": {}, "active": {}, "updated_at": None})
     return public_snapshot(_store._merged())
 
 
 def status() -> dict:
     if _store is None:
-        return {"configured": False, "writers": 0}
+        return {"configured": False, "enabled": is_enabled(), "writers": 0}
     raw = _store._merged()
-    return {"configured": True, "writers": raw["writers"], "updated_at": raw["updated_at"]}
+    return {
+        "configured": True,
+        "enabled": is_enabled(),
+        "writers": raw["writers"],
+        "updated_at": raw["updated_at"],
+    }
 
 
 def _reset_for_tests() -> None:
-    global _store
+    global _store, _config_get
     with _store_lock:
         _store = None
+        _config_get = lambda key, default=None: default  # noqa: E731

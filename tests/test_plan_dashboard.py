@@ -198,6 +198,83 @@ class ModuleTests(unittest.TestCase):
         snap = pd.snapshot()
         self.assertEqual(snap["routes"][0]["last"]["task"], "title_generation")
         self.assertTrue(pd.status()["configured"])
+        self.assertTrue(pd.status()["enabled"])
+
+    def test_plan_dashboard_disabled_via_config_pauses_collection(self):
+        class State:
+            data_dir = Path(self._tmp.name)
+
+        class Ctx:
+            state = State()
+            enabled = False
+
+            def get_config(self, key, default=None):
+                if key == "plan_dashboard_enabled":
+                    return self.enabled
+                return default
+
+        ctx = Ctx()
+        pd.configure(ctx)
+        self.assertFalse(pd.status()["enabled"])
+        item = event()
+        pd.on_pre_api(**item)
+        pd.on_post_api(**item)
+        self.assertEqual(pd.snapshot()["routes"], [])
+
+    def test_stale_writer_files_compact_into_archive_without_losing_history(self):
+        root = Path(self._tmp.name) / "plan-dashboard"
+        root.mkdir(parents=True, exist_ok=True)
+        old_ts = 1000.0
+        for idx in range(5):
+            pid = 9000 + idx
+            w = pd.PlanDashboard(Path(self._tmp.name), pid=pid, session_resolver=lambda sid, p="": {
+                "session_id": sid, "session_name": sid, "session_channel": p
+            })
+            ev = event(turn_id=f"turn-{idx}", api_request_id=f"req-{idx}", ended_at=1002.0 + idx)
+            w.pre(ev)
+            w.post(ev)
+            payload = json.loads(w.state_file.read_text(encoding="utf-8"))
+            payload["updated_at"] = old_ts
+            w.state_file.write_text(json.dumps(payload), encoding="utf-8")
+
+        live = pd.PlanDashboard(Path(self._tmp.name), pid=4242, session_resolver=lambda sid, p="": {
+            "session_id": sid, "session_name": sid, "session_channel": p
+        })
+        snap = pd.public_snapshot(live._merged())
+        self.assertEqual(snap["routes"][0]["calls"], 5)
+        self.assertTrue(live.archive_file.exists())
+        self.assertLessEqual(len(list(root.glob("state-*.json"))), 1)
+
+    def test_active_only_route_is_visible_in_public_snapshot(self):
+        store = pd.PlanDashboard(Path(self._tmp.name), pid=111)
+        store.stream({"turn_id": "t1", "model": "live-only", "base_url": "https://api.example.com/v1"}, "start")
+        store.stream({"turn_id": "t1", "delta": "hello"}, "delta")
+        snap = pd.public_snapshot(store._merged())
+        self.assertEqual(snap["active_count"], 1)
+        self.assertEqual(len(snap["routes"]), 1)
+        self.assertEqual(snap["routes"][0]["model"], "live-only")
+
+    def test_session_metadata_infers_hermes_home_from_plugin_data_dir(self):
+        import sqlite3
+        home = Path(self._tmp.name) / "hermes-home"
+        plugin_data = home / "plugin-data" / "perf-hud"
+        plugin_data.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(home / "state.db")
+        con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, display_name TEXT, source TEXT)")
+        con.execute("INSERT INTO sessions VALUES ('sess-42', 'Test Session', '', 'desktop')")
+        con.commit()
+        con.close()
+        pd._SESSION_CACHE.clear()
+        store = pd.PlanDashboard(plugin_data, pid=777)
+        meta = store._session_resolver("sess-42", "")
+        self.assertEqual(meta["session_name"], "Test Session")
+        self.assertEqual(meta["session_channel"], "desktop")
+
+    def test_session_cache_is_bounded(self):
+        pd._SESSION_CACHE.clear()
+        for i in range(pd.MAX_SESSION_CACHE + 25):
+            pd.session_metadata(f"bounded-sess-{i}", "cli")
+        self.assertLessEqual(len(pd._SESSION_CACHE), pd.MAX_SESSION_CACHE)
 
 
 if __name__ == "__main__":

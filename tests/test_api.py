@@ -149,7 +149,8 @@ class RouteTests(unittest.TestCase):
         body = response.json()
         self.assertTrue(body["ok"])
         self.assertIn("<title>Perf HUD — Gateway / Plan Dashboard</title>", body["html"])
-        self.assertIn('window.name==="perf-hud-plan-dashboard"', body["html"])
+        self.assertIn('window.location.protocol==="data:"||window.parent!==window', body["html"])
+        self.assertNotIn("__HERMES_SESSION_TOKEN__", body["html"])
         self.assertIn('message.type!=="perf-hud:plan-dashboard"', body["html"])
         self.assertIn('event.source!==window.parent', body["html"])
 

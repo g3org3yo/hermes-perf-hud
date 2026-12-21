@@ -27,6 +27,7 @@ import {
   PopoverContent,
   PopoverTrigger,
   ROUTES_AREA,
+  SandboxedFrame,
   Separator,
   SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS
@@ -38,7 +39,6 @@ const ID = 'perf-hud'
 const EVENT = `plugin.${ID}.stats.update`
 const AGENT_STEPS_NOTE = '*Equivalent to LLM calls in the current Hermes telemetry API.'
 const PLAN_PATH = '/perf-hud/plans'
-const PLAN_FRAME_NAME = 'perf-hud-plan-dashboard'
 const PLAN_BRIDGE_TYPE = 'perf-hud:plan-dashboard'
 
 let rest = null
@@ -403,15 +403,30 @@ function Chip() {
 
 function PlanDashboardPage() {
   const frameRef = useRef(null)
+  const latestMessageRef = useRef(null)
   const [source, setSource] = useState('')
   const [sourceError, setSourceError] = useState('')
+  const [disabled, setDisabled] = useState(false)
+
+  const sendMessage = useCallback((message) => {
+    latestMessageRef.current = message
+    frameRef.current?.contentWindow?.postMessage(message, '*')
+  }, [])
 
   useEffect(() => {
     let live = true
-    call('/plan-dashboard/source')
-      .then((res) => {
+    Promise.all([
+      call('/plan-dashboard/status').catch(() => ({ enabled: true })),
+      call('/plan-dashboard/source')
+    ])
+      .then(([st, res]) => {
+        if (!live) return
+        if (st && st.enabled === false) {
+          setDisabled(true)
+          return
+        }
         if (!res || typeof res.html !== 'string') throw new Error('The Plan Dashboard document is unavailable.')
-        if (live) setSource(res.html)
+        setSource(res.html)
       })
       .catch((err) => {
         if (live) setSourceError(String((err && err.message) || err))
@@ -420,7 +435,7 @@ function PlanDashboardPage() {
   }, [])
 
   useEffect(() => {
-    if (!source) return undefined
+    if (!source || disabled) return undefined
     let live = true
     let timer = null
     const poll = async () => {
@@ -432,9 +447,9 @@ function PlanDashboardPage() {
       } catch (err) {
         message = { type: PLAN_BRIDGE_TYPE, error: String((err && err.message) || err) }
       }
-      // The sandboxed srcdoc frame has an opaque origin. Only the allow-listed
+      // The sandboxed frame has an opaque origin. Only the allow-listed
       // dashboard snapshot crosses this boundary; authentication stays in ctx.rest.
-      frameRef.current?.contentWindow?.postMessage(message, '*')
+      sendMessage(message)
       if (live) timer = window.setTimeout(poll, 1000)
     }
     void poll()
@@ -442,7 +457,14 @@ function PlanDashboardPage() {
       live = false
       window.clearTimeout(timer)
     }
-  }, [source])
+  }, [source, disabled, sendMessage])
+
+  if (disabled) {
+    return jsx('div', {
+      className: 'p-4 text-(--ui-text-tertiary)',
+      children: 'Gateway / Plan Dashboard is disabled in Perf HUD settings (plan_dashboard_enabled = false).'
+    })
+  }
 
   if (!source) {
     return jsx('div', {
@@ -451,11 +473,17 @@ function PlanDashboardPage() {
     })
   }
 
-  return jsx('iframe', {
+  const frameSrc = `data:text/html;charset=utf-8,${encodeURIComponent(source)}`
+
+  return jsx(SandboxedFrame, {
     ref: frameRef,
-    name: PLAN_FRAME_NAME,
     sandbox: 'allow-scripts',
-    srcDoc: source,
+    src: frameSrc,
+    onLoad: () => {
+      if (latestMessageRef.current) {
+        frameRef.current?.contentWindow?.postMessage(latestMessageRef.current, '*')
+      }
+    },
     title: 'Perf HUD — Gateway / Plan Dashboard',
     style: {
       width: '100%',

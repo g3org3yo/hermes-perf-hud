@@ -88,6 +88,7 @@ Settings live in the plugin's own documented subtree,
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `chip_enabled` | `true` | Show the chip in the status bar. |
+| `plan_dashboard_enabled` | `true` | Enable the Gateway / Plan Dashboard page and multi-channel collector. |
 | `chip_metric` | `tps` | Chip text at rest: `tps` (`96.6 t/s`), `tps_ttft` (`96.6 t/s · 980ms`), `calls` (`29 calls`). |
 | `history_enabled` | `true` | Keep local performance metadata for recent sessions. |
 | `history_max_sessions` | `50` | Records kept in the history file (oldest dropped). |
@@ -193,11 +194,12 @@ payload and the JSON on disk for it.
 **Network requests: none toward providers or third parties.** The only outbound path is
 the in-process desktop event bridge; REST polling stays on your own Hermes backend.
 The current Webapp/Desktop page fetches its fixed HTML document and metrics through
-the authenticated, namespace-scoped `ctx.rest` door, then passes metrics into a
-sandboxed `srcdoc` frame. It contains no hard-coded server URL and the frame never
-receives a session token. The legacy standalone page retains its authenticated
-Dashboard polling path. No provider or local-model endpoint is contacted by the
-plugin itself. No credentials, no OAuth flow, no background service, no subprocess.
+the authenticated, namespace-scoped `ctx.rest` door, then passes metrics into
+`@hermes/plugin-sdk`'s `SandboxedFrame`. It contains no hard-coded server URL and the
+frame never receives or reads a session token. The legacy standalone page uses
+same-origin authenticated cookies (`credentials: "include"`). No provider or local-model
+endpoint is contacted by the plugin itself. No credentials, no OAuth flow, no background
+service, no subprocess.
 
 ## Architecture
 
@@ -214,13 +216,13 @@ observer hooks → aggregation → runtime registry → Python→Desktop event b
 * `history.py` persists an allow-listed record per session, atomically, capped at 50,
   quarantining a corrupt file instead of crashing.
 * `desktop/plugin.js` renders the chip and popover using only the public
-  `@hermes/plugin-sdk` (`STATUSBAR_AREAS`, `Popover`, `Button`, `Separator`) — no DOM
-  patching, no internal component access. It also registers `/perf-hud/plans` through
-  `ROUTES_AREA` and `SIDEBAR_NAV_AREA`, so the same package works in the current
-  Webapp and Desktop shells.
+  `@hermes/plugin-sdk` (`STATUSBAR_AREAS`, `Popover`, `Button`, `Separator`,
+  `SandboxedFrame`) — no DOM patching, no internal component access. It also registers
+  `/perf-hud/plans` through `ROUTES_AREA` and `SIDEBAR_NAV_AREA`, so the same package
+  works in both the current Portal/Classic Webapp and Desktop shells.
 * `dashboard/plan-dashboard.html` is the single Plan Dashboard document and rendering
   implementation. The new route obtains it and its snapshots through `ctx.rest`, then
-  uses a named, sandboxed `srcdoc` frame as an allow-listed snapshot bridge; the legacy
+  passes allow-listed snapshots via `postMessage` into `SandboxedFrame`; the legacy
   Dashboard `dist/index.js` entry embeds the same document directly.
 
 Details — hook payload filtering, session identity, process/isolation behaviour,

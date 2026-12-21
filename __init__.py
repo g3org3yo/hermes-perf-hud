@@ -96,18 +96,33 @@ def register(ctx) -> None:
     def session_end(**event: Any) -> None:
         rt.on_session_boundary(False, **event)
 
+    def plan_pre_api(**event: Any) -> None:
+        plans.on_pre_api(**event)
+
+    def plan_post_api(**event: Any) -> None:
+        plans.on_post_api(**event)
+
+    def plan_stream_start(**event: Any) -> None:
+        plans.on_stream_start(**event)
+
+    def plan_stream_delta(**event: Any) -> None:
+        plans.on_stream_delta(**event)
+
+    def plan_stream_end(**event: Any) -> None:
+        plans.on_stream_end(**event)
+
     hooks: dict[str, Callable[..., Any]] = {
         # request-scoped: one entry per provider attempt (the TPS/TTFT source)
         "pre_api_request": pre_api,
         "post_api_request": post_api,
         "api_request_error": api_error,
         # Auxiliary traffic belongs in the multi-channel view, not the chip.
-        "pre_auxiliary_call": plans.on_pre_api,
-        "post_auxiliary_call": plans.on_post_api,
+        "pre_auxiliary_call": plan_pre_api,
+        "post_auxiliary_call": plan_post_api,
         # Stream observers retain len(delta), never the streamed text.
-        "on_stream_start": plans.on_stream_start,
-        "on_stream_delta": plans.on_stream_delta,
-        "on_stream_end": plans.on_stream_end,
+        "on_stream_start": plan_stream_start,
+        "on_stream_delta": plan_stream_delta,
+        "on_stream_end": plan_stream_end,
         # turn + tool lifecycle
         "post_llm_call": rt.on_post_turn,
         "post_tool_call": rt.on_tool_call,
