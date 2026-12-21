@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-12-21
+
+### Added
+
+- **Gateway / Plan dashboard**: full page at `/perf-hud/plans` registered through
+  the official `ROUTES_AREA` and `SIDEBAR_NAV_AREA` SDK (plus legacy `/perf-hud`
+  Dashboard tab), with one card per channel and model, live active-call estimates,
+  confirmed decode rates, full-API TPS, median TTFT, token/cache/reasoning totals,
+  errors and recent calls.
+- Passive stream observers (`on_stream_start`, `on_stream_delta`, `on_stream_end`) and
+  auxiliary-call observers. Stream handlers retain only `len(delta)`, never its text.
+- Local endpoint grouping for loopback, RFC1918, `.local` and common container hosts.
+- Per-process JSON snapshots with merged, de-duplicated reads for Gateway/Desktop or
+  isolated-worker deployments, plus automatic compaction of stale `state-*.json`
+  writer files into `archive.json` without losing history.
+- `GET /plan-dashboard`, `/plan-dashboard/source` and `/plan-dashboard/status` REST routes.
+- **Session token accounting**: token totals and per-session decode/full-API rates with read-only title/source
+  resolution from the profile's `state.db` (resolved via `HERMES_HOME` or `plugin-data` sibling path) and session-ID fallbacks; rate windows stay per-route.
+- **`plan_dashboard_enabled`** config option (`true` by default) to disable the Plan Dashboard
+  page and multi-channel stream collector while keeping the status-bar chip active.
+- Dashboard and API tests covering channel classification, rate formulas, short-stream
+  suppression, errors, stream privacy, stale calls, writer compaction, config toggling,
+  and multi-process merging (85 tests total).
+
+### Security & Compatibility
+
+- Embedded the Desktop Plan Dashboard inside `@hermes/plugin-sdk`'s `SandboxedFrame`
+  (`data:` URL, `sandbox="allow-scripts"`, `postMessage` snapshot bridge) instead of a
+  raw `<iframe>`.
+- Removed legacy `window.__HERMES_SESSION_TOKEN__` reading from `plan-dashboard.html`;
+  standalone HTTP mode uses same-origin cookie auth (`credentials: "include"`).
+- Bounded `_SESSION_CACHE` (`MAX_SESSION_CACHE = 512`), pruned stale `_active` entries
+  using wall-clock `recorded_at`, and preserved active-only routes in `public_snapshot`.
+
 ## [1.0.0] — 2026-10-28
 
 First public release. Verified against a packaged Hermes Desktop build
@@ -52,8 +86,8 @@ real sessions.
   `@hermes/plugin-sdk`.
 - All nine observer hooks are read-only: no handler returns a value, blocks a
   tool, or mutates a message. Disabling the plugin cannot change how a turn runs.
-- No network requests are made by this plugin. The only outbound path is the
-  in-process desktop bridge; the REST routes are served by the local dashboard.
+- No provider or third-party requests are made by this plugin. The only outbound path is
+  the in-process desktop bridge; its HTML page polls only the local Hermes Dashboard.
 - Requires Hermes `>=0.22.5` (the first release whose desktop SDK exposes
   `STATUSBAR_AREAS`).
 - The desktop half is materialised into `<HERMES_HOME>/desktop-plugins/` by the

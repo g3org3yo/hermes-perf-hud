@@ -26,15 +26,20 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  ROUTES_AREA,
+  SandboxedFrame,
   Separator,
+  SIDEBAR_NAV_AREA,
   STATUSBAR_AREAS
 } from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 const ID = 'perf-hud'
 const EVENT = `plugin.${ID}.stats.update`
 const AGENT_STEPS_NOTE = '*Equivalent to LLM calls in the current Hermes telemetry API.'
+const PLAN_PATH = '/perf-hud/plans'
+const PLAN_BRIDGE_TYPE = 'perf-hud:plan-dashboard'
 
 let rest = null
 
@@ -396,12 +401,113 @@ function Chip() {
   })
 }
 
+function PlanDashboardPage() {
+  const frameRef = useRef(null)
+  const latestMessageRef = useRef(null)
+  const [source, setSource] = useState('')
+  const [sourceError, setSourceError] = useState('')
+  const [disabled, setDisabled] = useState(false)
+
+  const sendMessage = useCallback((message) => {
+    latestMessageRef.current = message
+    frameRef.current?.contentWindow?.postMessage(message, '*')
+  }, [])
+
+  useEffect(() => {
+    let live = true
+    Promise.all([
+      call('/plan-dashboard/status').catch(() => ({ enabled: true })),
+      call('/plan-dashboard/source')
+    ])
+      .then(([st, res]) => {
+        if (!live) return
+        if (st && st.enabled === false) {
+          setDisabled(true)
+          return
+        }
+        if (!res || typeof res.html !== 'string') throw new Error('The Plan Dashboard document is unavailable.')
+        setSource(res.html)
+      })
+      .catch((err) => {
+        if (live) setSourceError(String((err && err.message) || err))
+      })
+    return () => { live = false }
+  }, [])
+
+  useEffect(() => {
+    if (!source || disabled) return undefined
+    let live = true
+    let timer = null
+    const poll = async () => {
+      let message
+      try {
+        const res = await call('/plan-dashboard')
+        if (!res || !res.dashboard) throw new Error('The Plan Dashboard returned no snapshot.')
+        message = { type: PLAN_BRIDGE_TYPE, data: res.dashboard }
+      } catch (err) {
+        message = { type: PLAN_BRIDGE_TYPE, error: String((err && err.message) || err) }
+      }
+      // The sandboxed frame has an opaque origin. Only the allow-listed
+      // dashboard snapshot crosses this boundary; authentication stays in ctx.rest.
+      sendMessage(message)
+      if (live) timer = window.setTimeout(poll, 1000)
+    }
+    void poll()
+    return () => {
+      live = false
+      window.clearTimeout(timer)
+    }
+  }, [source, disabled, sendMessage])
+
+  if (disabled) {
+    return jsx('div', {
+      className: 'p-4 text-(--ui-text-tertiary)',
+      children: 'Gateway / Plan Dashboard is disabled in Perf HUD settings (plan_dashboard_enabled = false).'
+    })
+  }
+
+  if (!source) {
+    return jsx('div', {
+      className: sourceError ? 'p-4 text-(--ui-danger)' : 'p-4 text-(--ui-text-tertiary)',
+      children: sourceError || 'Loading Gateway / Plan Dashboard…'
+    })
+  }
+
+  const frameSrc = `data:text/html;charset=utf-8,${encodeURIComponent(source)}`
+
+  return jsx(SandboxedFrame, {
+    ref: frameRef,
+    sandbox: 'allow-scripts',
+    src: frameSrc,
+    onLoad: () => {
+      if (latestMessageRef.current) {
+        frameRef.current?.contentWindow?.postMessage(latestMessageRef.current, '*')
+      }
+    },
+    title: 'Perf HUD — Gateway / Plan Dashboard',
+    style: {
+      width: '100%',
+      height: 'calc(100vh - 130px)',
+      minHeight: '620px',
+      border: 0,
+      display: 'block',
+      background: 'transparent'
+    }
+  })
+}
+
 export default {
   id: ID, // must match the folder name
   name: 'Perf HUD',
-  description: 'Live TPS, TTFT, calls and token metrics for the focused session.',
+  description: 'Live TPS, TTFT, token metrics and a multi-channel Gateway dashboard.',
   register(ctx) {
     rest = ctx.rest
     ctx.register({ id: 'chip', area: STATUSBAR_AREAS.right, order: 205, render: () => jsx(Chip, {}) })
+    ctx.register({ id: 'plan-page', area: ROUTES_AREA, data: { path: PLAN_PATH }, render: () => jsx(PlanDashboardPage, {}) })
+    ctx.register({
+      id: 'plan-nav',
+      area: SIDEBAR_NAV_AREA,
+      data: { path: PLAN_PATH, label: 'Gateway / Plan Dashboard', codicon: 'graph' }
+    })
   }
 }

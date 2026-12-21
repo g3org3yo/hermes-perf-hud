@@ -34,6 +34,10 @@ popover      TPS · Session Avg TPS · TTFT · LLM calls ·
 | **Session duration** | Wall clock from the first observed event to the latest — never the span of a single API call. |
 | **Status-bar chip** | `tps` (`96.6 t/s`), `tps_ttft` (`96.6 t/s · 980ms`) or `calls` (`29 calls`). |
 | **Performance popover** | Every metric above in one table, with model and provider identity. |
+| **Gateway / Plan dashboard** | A full page at `/perf-hud/plans` in the current Hermes Webapp/Desktop, registered through the official `ROUTES_AREA` + `SIDEBAR_NAV_AREA` SDK. It groups real Gateway, Desktop and auxiliary traffic by channel and model, with active-call estimates, confirmed decode rates, full-API TPS, TTFT, token/cache counters, errors and recent-call history. The legacy `/perf-hud` Dashboard tab remains available on older hosts. |
+| **Local model visibility** | Loopback, RFC1918, `.local` and container-host endpoints are grouped as `Local` automatically; no endpoint is probed. |
+| **Multi-process safety** | Gateway and Dashboard writers keep per-process snapshots; reads merge and de-duplicate them, so one writer cannot overwrite the other's metrics. |
+| **Session token accounting** | Token totals and decode/full-API rates are grouped by session rather than shown as a per-call window. The session table resolves `title` and `source` from the profile's read-only `state.db`, with `display_name` / session-ID fallbacks. Route-card speed windows remain separate. |
 | **History** | On by default: performance metadata for the last 50 sessions, one JSON file per profile. No content, ever. |
 | **Reset / clear controls** | `Reset current statistics` zeroes the plugin's own counters; `Clear history` empties the history file. Neither touches Hermes session state. |
 
@@ -61,14 +65,16 @@ hermes plugins validate "$LOCALAPPDATA/hermes/plugins/perf-hud"
 # 3. enable it — the running gateway picks up the hooks immediately
 hermes plugins enable perf-hud
 
-# 4. restart the Hermes desktop app once
+# 4. open Hermes Webapp/Desktop; if the page is not visible yet, run
+#    "Reload desktop plugins" from the Command Palette
 ```
 
-**Why the restart?** The backend half (hooks, history, REST routes) is live as soon
-as the plugin is enabled. The desktop half (`desktop/plugin.js`) is materialised
-into `<HERMES_HOME>/desktop-plugins/` by the Electron app **at startup**, so the
-chip is painted after the first restart. Until then the numbers are already being
-collected — nothing is lost.
+**Why the reload?** The backend half (hooks, history, REST routes) is live as soon
+as the plugin is enabled. Current Webapp/Desktop hosts reconcile and watch the
+`desktop/` half automatically; **Reload desktop plugins** forces an immediate
+rescan after a manual install. The new page then appears in the sidebar as
+**Gateway / Plan Dashboard** at `/perf-hud/plans`. Until the UI loads, numbers are
+already being collected — nothing is lost.
 
 Requirements: Hermes Agent `>=0.22.5` (the first release whose desktop SDK exports
 `STATUSBAR_AREAS`). Python standard library only; no third-party dependencies.
@@ -84,6 +90,7 @@ Settings live in the plugin's own documented subtree,
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `chip_enabled` | `true` | Show the chip in the status bar. |
+| `plan_dashboard_enabled` | `true` | Enable the Gateway / Plan Dashboard page and multi-channel collector. |
 | `chip_metric` | `tps` | Chip text at rest: `tps` (`96.6 t/s`), `tps_ttft` (`96.6 t/s · 980ms`), `calls` (`29 calls`). |
 | `history_enabled` | `true` | Keep local performance metadata for recent sessions. |
 | `history_max_sessions` | `50` | Records kept in the history file (oldest dropped). |
@@ -176,7 +183,9 @@ tool_time_ms · llm_calls
 
 **Never stored**, and not present in any snapshot, event or disk record: prompts,
 model responses, conversation contents, tool arguments, tool results, request
-bodies, API keys.
+bodies, API keys. The Plan Dashboard additionally stores session IDs, generated
+session titles and source channels as metadata; it never reads message bodies to
+construct those labels.
 
 Three gates enforce it: handlers copy a fixed field list, `snapshot()` builds a new
 dict with no text key, and the history writer persists an allow-list
@@ -184,10 +193,15 @@ dict with no text key, and the history writer persists an allow-list
 prompt/response/argument/result fields and then scan the snapshot, the broadcast
 payload and the JSON on disk for it.
 
-**Network requests: none.** The plugin makes no outbound connections. The only
-cross-process path is the in-process desktop event bridge
-(`broadcast_plugin_event`); the REST routes are served by your own local dashboard.
-No credentials, no OAuth, no background service, no subprocess.
+**Network requests: none toward providers or third parties.** The only outbound path is
+the in-process desktop event bridge; REST polling stays on your own Hermes backend.
+The current Webapp/Desktop page fetches its fixed HTML document and metrics through
+the authenticated, namespace-scoped `ctx.rest` door, then passes metrics into
+`@hermes/plugin-sdk`'s `SandboxedFrame`. It contains no hard-coded server URL and the
+frame never receives or reads a session token. The legacy standalone page uses
+same-origin authenticated cookies (`credentials: "include"`). No provider or local-model
+endpoint is contacted by the plugin itself. No credentials, no OAuth flow, no background
+service, no subprocess.
 
 ## Architecture
 
@@ -196,7 +210,7 @@ observer hooks → aggregation → runtime registry → Python→Desktop event b
               → Desktop SDK → status-bar chip → popover → optional local history
 ```
 
-* `__init__.py` registers nine observer hooks and wraps each in a fail-open guard,
+* `__init__.py` registers fourteen observer hooks and wraps each in a fail-open guard,
   so a telemetry bug can never break a turn.
 * `aggregation.py` is pure — events in, snapshot out, no I/O, no host imports.
 * `runtime.py` is the single process-wide registry, shared by the hook half and the
@@ -204,8 +218,14 @@ observer hooks → aggregation → runtime registry → Python→Desktop event b
 * `history.py` persists an allow-listed record per session, atomically, capped at 50,
   quarantining a corrupt file instead of crashing.
 * `desktop/plugin.js` renders the chip and popover using only the public
-  `@hermes/plugin-sdk` (`STATUSBAR_AREAS`, `Popover`, `Button`, `Separator`) — no DOM
-  patching, no internal component access.
+  `@hermes/plugin-sdk` (`STATUSBAR_AREAS`, `Popover`, `Button`, `Separator`,
+  `SandboxedFrame`) — no DOM patching, no internal component access. It also registers
+  `/perf-hud/plans` through `ROUTES_AREA` and `SIDEBAR_NAV_AREA`, so the same package
+  works in both the current Portal/Classic Webapp and Desktop shells.
+* `dashboard/plan-dashboard.html` is the single Plan Dashboard document and rendering
+  implementation. The new route obtains it and its snapshots through `ctx.rest`, then
+  passes allow-listed snapshots via `postMessage` into `SandboxedFrame`; the legacy
+  Dashboard `dist/index.js` entry embeds the same document directly.
 
 Details — hook payload filtering, session identity, process/isolation behaviour,
 the privacy boundary and the REST surface — are in
@@ -222,6 +242,9 @@ the privacy boundary and the REST surface — are in
 | `POST /reset` | Zero the plugin's in-memory aggregation for one session (or all). |
 | `POST /clear-history` | Empty the history file. Keeps live counters. |
 | `GET /status` | Version, tracked sessions, broadcast counters, history stats. |
+| `GET /plan-dashboard` | Merged channel/model cards, active streams, confirmed rates, per-session token/cache/error counters and recent calls. |
+| `GET /plan-dashboard/source` | The fixed static HTML document used by the new Webapp/Desktop `srcdoc` bridge; accepts no path input. |
+| `GET /plan-dashboard/status` | Collector configuration, writer count and latest snapshot timestamp. |
 
 ## Controls
 
@@ -233,10 +256,11 @@ the privacy boundary and the REST surface — are in
 
 ## Troubleshooting
 
-**The chip does not appear.** The desktop half is copied into
-`<HERMES_HOME>/desktop-plugins/` at app startup. Quit and reopen the desktop app
-after enabling, then confirm the backend is alive with `hermes plugins list` and
-`GET /api/plugins/perf-hud/status` (with the dashboard's auth ticket).
+**The chip or Plan page does not appear.** Current Webapp/Desktop hosts watch the
+materialised desktop half; run **Reload desktop plugins** from the Command Palette
+after a manual install. Confirm the backend is alive with `hermes plugins list` and
+`GET /api/plugins/perf-hud/status` (through the host's authenticated API). On an older
+Electron host without live reconciliation, restart the app once.
 
 **TTFT shows `—`.** Hermes did not report `first_chunk_at` for those calls (some
 providers and some non-streaming paths do not). No sample is invented; other
@@ -275,12 +299,13 @@ auth ticket; unauthenticated requests get a masked 404, not a 401.
 
 ```bash
 cd tests
-python -m unittest discover -v          # 65 tests, stdlib only — no pytest needed
+python -m unittest discover -v          # 80 tests, stdlib only — no pytest needed
 ```
 
 ```bash
 hermes plugins validate "$LOCALAPPDATA/hermes/plugins/perf-hud"
-node --check desktop/plugin.js          # after copying it to a .mjs file
+node --input-type=module --check < desktop/plugin.js
+node --check dashboard/dist/index.js
 ```
 
 `tests/test_api.py` mounts the real FastAPI router through `TestClient` and skips
