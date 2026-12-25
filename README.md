@@ -34,7 +34,7 @@ popover      TPS · Session Avg TPS · TTFT · LLM calls ·
 | **Session duration** | Wall clock from the first observed event to the latest — never the span of a single API call. |
 | **Status-bar chip** | `tps` (`96.6 t/s`), `tps_ttft` (`96.6 t/s · 980ms`) or `calls` (`29 calls`). |
 | **Performance popover** | Every metric above in one table, with model and provider identity. |
-| **Gateway / Plan dashboard** | A full page at `/perf-hud/plans` in the current Hermes Webapp/Desktop, registered through the official `ROUTES_AREA` + `SIDEBAR_NAV_AREA` SDK. It groups real Gateway, Desktop and auxiliary traffic by channel and model, with active-call estimates, confirmed decode rates, full-API TPS, TTFT, token/cache counters, errors and recent-call history. The legacy `/perf-hud` Dashboard tab remains available on older hosts. |
+| **Gateway / Plan dashboard** | A full page at `/perf-hud/plans` in the current Hermes Webapp/Desktop, registered through the official `ROUTES_AREA` + `SIDEBAR_NAV_AREA` SDK. It groups real Gateway, Desktop and auxiliary traffic by channel and model, with active-call estimates, confirmed decode rates, full-API TPS, TTFT, token/cache counters, errors and recent-call history. Model cards are deterministically ordered: the three most recently active models are pinned at the top under a "Pinned · Recent" header, followed by an "Unpinned" section of up to six distinct models. The legacy `/perf-hud` Dashboard tab remains available on older hosts. |
 | **Local model visibility** | Loopback, RFC1918, `.local` and container-host endpoints are grouped as `Local` automatically; no endpoint is probed. |
 | **Multi-process safety** | Gateway and Dashboard writers keep per-process snapshots; reads merge and de-duplicate them, so one writer cannot overwrite the other's metrics. |
 | **Session token accounting** | Token totals and decode/full-API rates are grouped by session rather than shown as a per-call window. The session table resolves `title` and `source` from the profile's read-only `state.db`, with `display_name` / session-ID fallbacks. Route-card speed windows remain separate. |
@@ -49,6 +49,7 @@ Real captures from a packaged Hermes Desktop build (no mockups):
 | --- | --- |
 | ![Status-bar chip](docs/screenshots/chip.png) | The chip at rest (`123.3 t/s`), cropped from the real status bar of the capture below. |
 | ![Statistics popover](docs/screenshots/popover.png) | The statistics popover: throughput, calls, tokens, time, history and the two controls. |
+| ![Gateway / Plan Dashboard](docs/screenshots/plan-dashboard.png) | The Gateway / Plan Dashboard: summary KPIs, model cards with a pinned top-3 (most recently active) group and an unpinned section, session table and recent-call detail. |
 
 ## Installation
 
