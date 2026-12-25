@@ -1,0 +1,2 @@
+82e47287749094027a5fa8b51bd2affe66944a99a8cfa649b7b7cde17c8a9211  hermes-perf-hud-v1.1.3.zip
+82e47287749094027a5fa8b51bd2affe66944a99a8cfa649b7b7cde17c8a9211  hermes-perf-hud-v1.1.3-src.zip

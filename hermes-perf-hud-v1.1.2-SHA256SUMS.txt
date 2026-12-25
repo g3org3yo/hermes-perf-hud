@@ -1,2 +1,0 @@
-6a62a075b3c9c9e110b65eaa6e88aa81f376786ccb6f37ef19eaa6f7d9f8a535  hermes-perf-hud-v1.1.2.zip
-6a62a075b3c9c9e110b65eaa6e88aa81f376786ccb6f37ef19eaa6f7d9f8a535  hermes-perf-hud-v1.1.2-src.zip

@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] — 2026-12-25
+
+### Fixed
+
+- **Version consistency**: `dashboard/manifest.json` and `pyproject.toml` now report 1.1.3,
+  matching `plugin.yaml` (they were stale at 1.1.1 in the v1.1.2 artifacts). Release zips
+  rebuilt from the corrected tree; v1.1.2 tag/release left untouched as published.
+
 ## [1.1.2] — 2026-12-25
 
 ### Fixed
