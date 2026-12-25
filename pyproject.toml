@@ -8,7 +8,7 @@
 
 [project]
 name = "hermes-perf-hud"
-version = "1.0.0"
+version = "1.1.1"
 description = "Live performance HUD for the Hermes desktop app: status-bar TPS/TTFT chip, statistics popover, and local performance history"
 readme = "README.md"
 requires-python = ">=3.10"

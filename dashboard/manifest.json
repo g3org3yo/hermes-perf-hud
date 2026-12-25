@@ -3,7 +3,7 @@
   "label": "Perf HUD",
   "description": "Live status-bar TPS/TTFT plus a multi-channel Gateway dashboard, local history, cache and token metrics.",
   "icon": "Activity",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "tab": {
     "path": "/perf-hud",
     "position": "after:analytics"

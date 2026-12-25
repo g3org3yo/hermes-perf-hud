@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] — 2026-12-25
+
+### Changed
+
+- **Gateway / Plan dashboard model cards**: deterministic ordering with a pinned
+  top-3 group (most recently active models, tie-break by route id) shown under a
+  "Pinned · Recent" header with a badge on each card, followed by an "Unpinned"
+  section with up to 6 distinct models. Ordering is cached and only recomputed
+  when a route's last-seen timestamp changes, so stream ticks never reshuffle the
+  grid; sparklines keep stable positions.
+
 ## [1.1.0] — 2026-12-21
 
 ### Added
