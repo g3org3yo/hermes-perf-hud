@@ -61,6 +61,8 @@ HistoryStore = history.HistoryStore
 _lock = threading.RLock()
 _aggregates: dict[str, SessionAggregate] = {}
 _store: Optional[HistoryStore] = None
+_all_stores: list[HistoryStore] = []
+_known_dirs: list[Path] = []
 _ctx: Any = None
 _config_get = lambda key, default=None: DEFAULTS.get(key, default)  # noqa: E731
 _last_broadcast = 0.0
@@ -81,9 +83,18 @@ def configure(ctx: Any = None) -> None:
             data_dir = ctx.state.data_dir
         except Exception:  # pragma: no cover - host without plugin state
             data_dir = _HERE / "data"
-        _store = HistoryStore(Path(data_dir) / "history.json", _max_sessions())
+        data_dir = Path(data_dir)
+        if data_dir not in _known_dirs:
+            _known_dirs.append(data_dir)
+        store = HistoryStore(data_dir / "history.json", _max_sessions())
+        if not any(s.path == store.path for s in _all_stores):
+            _all_stores.append(store)
+        _store = store
     elif _store is None:
         _store = HistoryStore(_HERE / "data" / "history.json", _max_sessions())
+        if not _all_stores:
+            _all_stores.append(_store)
+            _known_dirs.append(_HERE / "data")
 
 
 def set_config_value(key: str, value: Any) -> dict[str, Any]:
@@ -219,8 +230,15 @@ def on_session_delete(**event: Any) -> None:
     with _lock:
         _aggregates.pop(session_id, None)
         _persisted_at.pop(session_id, None)
-    if config("history_enabled"):
-        store().delete(session_id)
+    stores = _all_stores or ([_store] if _store is not None else [])
+    for store in stores:
+        if config("history_enabled"):
+            store.delete(session_id)
+    # Plan Dashboard keeps its own records (session ids and titles) under
+    # <data dir>/plan-dashboard; deleted sessions must leave nothing behind there.
+    plans = _sibling("plan_dashboard")
+    for data_dir in _known_dirs:
+        plans.forget_sessions_everywhere(data_dir, session_id)
 
 
 def _after_change(session_id: str) -> None:
@@ -324,8 +342,14 @@ def history_list(limit: int = 50) -> list[dict[str, Any]]:
 
 
 def clear_history() -> dict[str, Any]:
-    ok = store().clear()
-    return {"cleared": ok, **store().stats()}
+    stores = _all_stores or ([_store] if _store is not None else [])
+    results = [store.clear() for store in stores]
+    # Clear history wipes the Plan Dashboard records too, even when the page is off.
+    plans = _sibling("plan_dashboard")
+    for data_dir in _known_dirs:
+        plans.wipe_plan_dashboard(data_dir)
+    ok = any(results) if results else False
+    return {"cleared": ok, **(store().stats() if _store is not None else {})}
 
 
 def config_view() -> dict[str, Any]:
@@ -341,7 +365,7 @@ def status() -> dict[str, Any]:
         calls = sum(agg.llm_calls for agg in _aggregates.values())
     return {
         "plugin": PLUGIN_ID,
-        "version": "1.0.0",
+        "version": "1.1.2",
         "sessions_tracked": active,
         "llm_calls_tracked": calls,
         "broadcasts_sent": _broadcasts,
@@ -358,6 +382,8 @@ def _reset_for_tests() -> None:
         _aggregates.clear()
         _persisted_at.clear()
     _store = None
+    _all_stores.clear()
+    _known_dirs.clear()
     _last_broadcast = 0.0
     _broadcasts = 0
     _event_errors = 0

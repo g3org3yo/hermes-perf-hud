@@ -105,6 +105,26 @@ def _optional_int(mapping: dict, key: str) -> Optional[int]:
     return int(_number(value))
 
 
+def _sanitize_base_url(url: Any) -> str:
+    """Keep only scheme, host and path of a provider address.
+
+    Userinfo (``user:pass@``), query strings (``?api_key=...``) and fragments are
+    dropped before anything is stored or returned, so logins never reach the
+    plan-dashboard state files."""
+    text = str(url or "")
+    if not text:
+        return ""
+    try:
+        parts = urlparse(text)
+        if parts.scheme and parts.netloc:
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+            return f"{parts.scheme}://{host}{port}{parts.path}"
+    except ValueError:
+        pass
+    return text.split("?", 1)[0].split("#", 1)[0]
+
+
 def channel_for(base_url: str, provider: str = "") -> str:
     """Return a display channel without probing the endpoint.
 
@@ -202,12 +222,72 @@ class PlanDashboard:
             if not isinstance(value, dict):
                 continue
             route = _new_route(str(value.get("model") or ""),
-                               str(value.get("base_url") or ""), str(value.get("provider") or ""))
+                               _sanitize_base_url(value.get("base_url")), str(value.get("provider") or ""))
             route["ratio"] = min(5.0, max(0.02, _number(value.get("ratio"), 0.5)))
             route["ratio_samples"] = int(_number(value.get("ratio_samples")))
             route["history"] = [r for r in (value.get("history") or []) if isinstance(r, dict)][-MAX_HISTORY:]
             route["last"] = route["history"][-1] if route["history"] else None
             self._routes[key] = route
+
+    def knows_session(self, session_id: str) -> bool:
+        """Whether this writer's own records — or its profile's session database —
+        know the id, so hook events can be routed to the right per-profile store."""
+        sid = str(session_id or "")
+        if not sid:
+            return False
+        for path in self._state_files():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                continue
+            for value in (data.get("active") or {}).values():
+                if isinstance(value, dict) and str(value.get("session_id") or "") == sid:
+                    return True
+            for route in (data.get("routes") or {}).values():
+                if not isinstance(route, dict):
+                    continue
+                for record in route.get("history") or []:
+                    if isinstance(record, dict) and str(record.get("session_id") or "") == sid:
+                        return True
+        home = self._hermes_home
+        if home:
+            db = Path(home) / "state.db"
+            if db.exists():
+                try:
+                    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+                    try:
+                        row = con.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone()
+                    finally:
+                        con.close()
+                    if row:
+                        return True
+                except (sqlite3.Error, OSError):
+                    pass
+        return False
+
+    def _state_files(self) -> list[Path]:
+        try:
+            return sorted(self.root.glob("state-*.json"))
+        except OSError:
+            return []
+
+    def forget_session(self, session_id: str) -> None:
+        """Drop every trace of one session from this writer's own state file."""
+        sid = str(session_id or "")
+        if not sid:
+            return
+        with self._lock:
+            self._load_locked()
+            for key in [k for k, v in self._active.items()
+                        if str(v.get("session_id") or "") == sid]:
+                self._active.pop(key, None)
+            for route in self._routes.values():
+                history = route.get("history") or []
+                kept = [r for r in history if str(r.get("session_id") or "") != sid]
+                if len(kept) != len(history):
+                    route["history"] = kept[-MAX_HISTORY:]
+                    route["last"] = kept[-1] if kept else None
+            self._write_locked(force=True)
 
     def _prune_stale_active_locked(self, now: float) -> None:
         stale = [
@@ -245,7 +325,7 @@ class PlanDashboard:
 
     def pre(self, event: dict) -> None:
         model = str(event.get("model") or "unknown")
-        base_url = str(event.get("base_url") or "")
+        base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
         key = _event_key(event)
         now = time.time()
@@ -312,7 +392,7 @@ class PlanDashboard:
 
     def post(self, event: dict) -> None:
         model = str(event.get("model") or event.get("response_model") or "unknown")
-        base_url = str(event.get("base_url") or "")
+        base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
         ended = _number(event.get("ended_at"), time.time())
         started = _number(event.get("started_at"), ended)
@@ -370,7 +450,7 @@ class PlanDashboard:
 
     def error(self, event: dict) -> None:
         model = str(event.get("model") or "unknown")
-        base_url = str(event.get("base_url") or "")
+        base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
         ended = _number(event.get("ended_at"), time.time())
         started = _number(event.get("started_at"), ended)
@@ -672,67 +752,173 @@ def public_snapshot(raw: dict, now: Optional[float] = None) -> dict:
     }
 
 
-_store: Optional[PlanDashboard] = None
+_stores: dict[str, PlanDashboard] = {}
+_store_order: list[str] = []
+_session_owner: dict[str, str] = {}
+_last_key: Optional[str] = None
 _store_lock = threading.Lock()
 _config_get = lambda key, default=None: default  # noqa: E731
 
 
 def configure(ctx: Any) -> None:
-    global _store, _config_get
+    """One collector per profile: each profile's ``configure`` adds its own store
+    keyed by data dir instead of replacing a shared global."""
+    global _config_get, _last_key
     data_dir = Path(getattr(ctx.state, "data_dir"))
     with _store_lock:
         _config_get = getattr(ctx, "get_config", _config_get)
-        _store = PlanDashboard(data_dir)
+        key = str(data_dir)
+        if key not in _stores:
+            _store_order.append(key)
+        _stores[key] = PlanDashboard(data_dir)
+        _last_key = key
 
 
 def is_enabled() -> bool:
     return bool(_config_get("plan_dashboard_enabled", True))
 
 
-def current() -> Optional[PlanDashboard]:
-    return _store
+def current(key: Optional[str] = None) -> Optional[PlanDashboard]:
+    with _store_lock:
+        if key is not None:
+            return _stores.get(str(key))
+        return _stores.get(_last_key) if _last_key is not None else None
+
+
+def _resolve_store(event: dict) -> Optional[PlanDashboard]:
+    """The collector that owns this event's session — one per profile, so a second
+    profile's configure() can never redirect the first profile's records."""
+    with _store_lock:
+        if not _stores:
+            return None
+        session_id = str(event.get("session_id") or "")
+        if session_id:
+            owner = _session_owner.get(session_id)
+            if owner is not None and owner in _stores:
+                return _stores[owner]
+            for key in _store_order:
+                store = _stores[key]
+                if store.knows_session(session_id):
+                    _session_owner[session_id] = key
+                    return store
+        if _last_key in _stores:
+            return _stores[_last_key]
+        return next(iter(_stores.values()))
+
+
+def _scrub_state_file(path: Path, session_id: Optional[str]) -> None:
+    """Rewrite one state/archive JSON dropping session records; ``session_id=None``
+    drops every session-scoped record (Clear history)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return
+    changed = False
+    active = data.get("active") or {}
+    for key in [k for k, v in active.items()
+                if isinstance(v, dict) and
+                (session_id is None or str(v.get("session_id") or "") == session_id)]:
+        del active[key]
+        changed = True
+    for route in (data.get("routes") or {}).values():
+        if not isinstance(route, dict):
+            continue
+        history = route.get("history") or []
+        kept = [r for r in history if not isinstance(r, dict) or
+                (session_id is None or str(r.get("session_id") or "") != session_id)]
+        if len(kept) != len(history):
+            route["history"] = kept[-MAX_HISTORY:]
+            route["last"] = kept[-1] if kept else None
+            changed = True
+    if not changed:
+        return
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def forget_sessions_everywhere(root: Path, session_id: str) -> None:
+    """Drop one session's records from every writer's state file under a profile's
+    data dir (state-*.json plus archive.json), so deleted sessions leave nothing."""
+    sid = str(session_id or "")
+    if not sid:
+        return
+    folder = Path(root) / "plan-dashboard"
+    if not folder.is_dir():
+        return
+    for path in sorted(folder.glob("state-*.json")):
+        _scrub_state_file(path, sid)
+    archive = folder / "archive.json"
+    if archive.exists():
+        _scrub_state_file(archive, sid)
+
+
+def wipe_plan_dashboard(root: Path) -> None:
+    """Delete every plan-dashboard record under a profile's data dir."""
+    import shutil
+    folder = Path(root) / "plan-dashboard"
+    if folder.is_dir():
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def on_pre_api(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.pre(event)
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.pre(event)
 
 
 def on_post_api(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.post(event)
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.post(event)
 
 
 def on_api_error(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.error(event)
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.error(event)
 
 
 def on_stream_start(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.stream(event, "start")
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.stream(event, "start")
 
 
-def on_stream_delta(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.stream(event, "delta")
+def on_stream_delta(**event: Any) -> Any:
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.stream(event, "delta")
 
 
 def on_stream_end(**event: Any) -> None:
-    if _store is not None and is_enabled():
-        _store.stream(event, "end")
+    if is_enabled():
+        store = _resolve_store(event)
+        if store is not None:
+            store.stream(event, "end")
 
 
 def snapshot() -> dict:
-    if _store is None or not is_enabled():
+    store = current()
+    if store is None or not is_enabled():
         return public_snapshot({"routes": {}, "active": {}, "updated_at": None})
-    return public_snapshot(_store._merged())
+    return public_snapshot(store._merged())
 
 
 def status() -> dict:
-    if _store is None:
+    store = current()
+    if store is None:
         return {"configured": False, "enabled": is_enabled(), "writers": 0}
-    raw = _store._merged()
+    raw = store._merged()
     return {
         "configured": True,
         "enabled": is_enabled(),
@@ -742,7 +928,10 @@ def status() -> dict:
 
 
 def _reset_for_tests() -> None:
-    global _store, _config_get
+    global _config_get, _last_key
     with _store_lock:
-        _store = None
+        _stores.clear()
+        _store_order.clear()
+        _session_owner.clear()
+        _last_key = None
         _config_get = lambda key, default=None: default  # noqa: E731

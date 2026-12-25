@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] — 2026-12-25
+
+### Fixed
+
+- **Session deletion now reaches the Plan Dashboard**: deleting a session (and
+  Clear history) also removes its id/title records from every writer's
+  `plan-dashboard/state-*.json` and `archive.json`, not just `history.json`.
+  Clear history wipes the Plan Dashboard folder even when the page is disabled.
+- **One collector per profile**: each profile's `configure()` keeps its own
+  store keyed by data dir; hook events are routed to the store that owns their
+  session (via existing records or the profile's session database), so one
+  profile's sessions can never land in another's folder.
+- **Provider addresses never carry logins**: stored and returned `base_url`
+  values keep only scheme, host and path — userinfo, query strings and fragments
+  are dropped before anything is written.
+- `status()` now reports the real plugin version (was stuck at 1.0.0).
+
 ## [1.1.1] — 2026-12-25
 
 ### Changed

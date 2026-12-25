@@ -277,5 +277,80 @@ class ModuleTests(unittest.TestCase):
         self.assertLessEqual(len(pd._SESSION_CACHE), pd.MAX_SESSION_CACHE)
 
 
+class PrivacyAndIsolationTests(unittest.TestCase):
+    """v1.1.2: credential-free provider URLs, per-profile collectors, deletion."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        pd._reset_for_tests()
+
+    def _ctx(self, name):
+        root = Path(self._tmp.name) / name
+        root.mkdir(parents=True, exist_ok=True)
+
+        class State:
+            data_dir = root
+
+        class Ctx:
+            state = State()
+
+        return Ctx(), root
+
+    def test_base_url_credentials_are_stripped_everywhere(self):
+        ctx, root = self._ctx("a")
+        pd.configure(ctx)
+        pd.on_pre_api(**event(base_url="https://user:pass@api.example.com/v1?api_key=***"))
+        pd.on_post_api(**event(base_url="https://user:pass@api.example.com/v1?api_key=***"))
+        snap = pd.snapshot()
+        self.assertEqual(snap["routes"][0]["base_url"], "https://api.example.com/v1")
+        blob = json.dumps(snap)
+        self.assertNotIn("user:pass", blob)
+        self.assertNotIn("sk-secret", blob)
+        for path in (root / "plan-dashboard").glob("state-*.json"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("user:pass", text)
+            self.assertNotIn("sk-secret", text)
+
+    def test_two_profiles_keep_separate_folders_and_route_by_session(self):
+        ctx_a, root_a = self._ctx("a")
+        ctx_b, root_b = self._ctx("b")
+        pd.configure(ctx_a)
+        pd.configure(ctx_b)  # b is last configured
+        pd.on_pre_api(**event(session_id="s-b"))
+        pd.configure(ctx_a)  # a is last configured again
+        pd.on_pre_api(**event(session_id="s-a"))
+        # s-b is now known to profile b's writer; it must route back to b.
+        pd.on_pre_api(**event(session_id="s-b"))
+        blob_a = "".join(p.read_text(encoding="utf-8")
+                         for p in (root_a / "plan-dashboard").glob("state-*.json"))
+        blob_b = "".join(p.read_text(encoding="utf-8")
+                         for p in (root_b / "plan-dashboard").glob("state-*.json"))
+        self.assertIn("s-a", blob_a)
+        self.assertNotIn("s-b", blob_a)
+        self.assertIn("s-b", blob_b)
+        self.assertNotIn("s-a", blob_b)
+
+    def test_forget_sessions_everywhere_scrubs_all_writers(self):
+        ctx, root = self._ctx("x")
+        pd.configure(ctx)
+        pd.on_pre_api(**event(session_id="keep", api_request_id="r-keep"))
+        pd.on_post_api(**event(session_id="drop", api_request_id="r-drop"))
+        folder = root / "plan-dashboard"
+        self.assertTrue(list(folder.glob("state-*.json")))
+        pd.forget_sessions_everywhere(root, "drop")
+        blob = "".join(p.read_text(encoding="utf-8") for p in folder.glob("*.json"))
+        self.assertNotIn("drop", blob)
+        self.assertIn("keep", blob)
+
+    def test_wipe_plan_dashboard_removes_the_folder(self):
+        ctx, root = self._ctx("w")
+        pd.configure(ctx)
+        pd.on_pre_api(**event())
+        self.assertTrue((root / "plan-dashboard").is_dir())
+        pd.wipe_plan_dashboard(root)
+        self.assertFalse((root / "plan-dashboard").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -311,5 +311,40 @@ class HookRegistrationTests(unittest.TestCase):
         self.assertTrue(path.exists())
 
 
+class PlanDashboardDeletionTests(unittest.TestCase):
+    """v1.1.2: session deletion and Clear history must reach the Plan Dashboard."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.data_dir = Path(self._tmp.name)
+        rt._reset_for_tests()
+        self.bridge = Bridge()
+        self.addCleanup(Bridge.uninstall)
+        rt.configure(FakeCtx(self.data_dir))
+
+    def _seed_plan_dashboard(self, session_id="s-plan"):
+        folder = self.data_dir / "plan-dashboard"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "state-999.json").write_text(json.dumps({
+            "routes": {"r": {"history": [{"session_id": session_id, "model": "m"}],
+                             "last": {"session_id": session_id}}},
+            "active": {"k": {"session_id": session_id}},
+        }), encoding="utf-8")
+        return folder
+
+    def test_session_delete_wipes_plan_dashboard_records(self):
+        folder = self._seed_plan_dashboard("s-gone")
+        rt.on_session_delete(session_id="s-gone", reason="user")
+        text = (folder / "state-999.json").read_text(encoding="utf-8")
+        self.assertNotIn("s-gone", text)
+
+    def test_clear_history_wipes_plan_dashboard_even_when_disabled(self):
+        folder = self._seed_plan_dashboard("s-any")
+        result = rt.clear_history()
+        self.assertTrue(result["cleared"])
+        self.assertFalse(folder.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
