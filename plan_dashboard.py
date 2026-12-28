@@ -7,9 +7,11 @@ No benchmark requests, host internals, prompts, responses or credentials.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
+import re
 import sqlite3
 import statistics
 import threading
@@ -105,24 +107,66 @@ def _optional_int(mapping: dict, key: str) -> Optional[int]:
     return int(_number(value))
 
 
+_DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _valid_host(host: str) -> bool:
+    """IPv4/IPv6 literal or a well-formed DNS name; brackets already stripped."""
+    if not host:
+        return False
+    if ":" in host:  # IPv6 literal (urlparse strips the brackets)
+        try:
+            ipaddress.IPv6Address(host)
+            return True
+        except ValueError:
+            return False
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.rstrip(".").split(".")
+    return len(labels) > 1 and all(_DOMAIN_LABEL_RE.match(label) for label in labels)
+
+
 def _sanitize_base_url(url: Any) -> str:
-    """Keep only scheme, host and path of a provider address.
+    """Keep only scheme, host and path of a provider address; reject the rest.
 
     Userinfo (``user:pass@``), query strings (``?api_key=...``) and fragments are
     dropped before anything is stored or returned, so logins never reach the
-    plan-dashboard state files."""
-    text = str(url or "")
+    plan-dashboard state files. A scheme-less address is accepted only when it
+    parses as a valid http(s) URL once ``//`` is prefixed; anything malformed
+    (bad IPv6 brackets, bad port, userinfo, junk host) is rejected as "".
+    """
+    text = str(url or "").strip()
     if not text:
         return ""
+    has_scheme = "://" in text
+    candidate = text if has_scheme else "//" + text
     try:
-        parts = urlparse(text)
-        if parts.scheme and parts.netloc:
-            host = parts.hostname or ""
-            port = f":{parts.port}" if parts.port else ""
-            return f"{parts.scheme}://{host}{port}{parts.path}"
+        parts = urlparse(candidate)
+        port = parts.port  # raises ValueError on a malformed/out-of-range port
     except ValueError:
-        pass
-    return text.split("?", 1)[0].split("#", 1)[0]
+        return ""
+    scheme = (parts.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        return ""
+    netloc = parts.netloc
+    if not netloc:
+        return ""
+    if "@" in netloc:
+        if not has_scheme:
+            # Scheme-less address carrying credentials: reject instead of guessing.
+            return ""
+        # With an explicit scheme, drop the userinfo and keep the bare host.
+        netloc = netloc.rsplit("@", 1)[1]
+        parts = urlparse(f"{scheme}://{netloc}{parts.path}")
+    host = parts.hostname
+    if not host or not _valid_host(host):
+        return ""
+    host = f"[{host}]" if ":" in host else host.lower()
+    port_part = f":{port}" if port is not None else ""
+    return f"{scheme}://{host}{port_part}{parts.path}"
 
 
 def channel_for(base_url: str, provider: str = "") -> str:
@@ -196,6 +240,8 @@ class PlanDashboard:
         self.root = Path(data_dir) / "plan-dashboard"
         self.state_file = self.root / f"state-{pid or os.getpid()}.json"
         self.archive_file = self.root / "archive.json"
+        self._data_key = str(Path(data_dir))
+        self._generation = _generation.get(self._data_key, 0)
         self._hermes_home = hermes_home if hermes_home is not None else _infer_hermes_home(Path(data_dir))
         if session_resolver is not None:
             self._session_resolver = session_resolver
@@ -211,6 +257,14 @@ class PlanDashboard:
         self._last_compact = 0.0
 
     def _load_locked(self) -> None:
+        current = _generation.get(self._data_key, 0)
+        if current != self._generation:
+            # A delete/clear happened elsewhere: drop stale in-memory state and
+            # reload from the scrubbed disk files instead of rewriting over them.
+            self._generation = current
+            self._loaded = False
+            self._routes.clear()
+            self._active.clear()
         if self._loaded:
             return
         self._loaded = True
@@ -324,6 +378,9 @@ class PlanDashboard:
         return key, None
 
     def pre(self, event: dict) -> None:
+        sid = str(event.get("session_id") or "")
+        if _is_tombstoned(self._data_key, sid):
+            return
         model = str(event.get("model") or "unknown")
         base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
@@ -350,6 +407,9 @@ class PlanDashboard:
             self._write_locked(force=True)
 
     def stream(self, event: dict, phase: str) -> None:
+        sid = str(event.get("session_id") or "")
+        if _is_tombstoned(self._data_key, sid):
+            return
         now = time.time()
         with self._lock:
             self._load_locked()
@@ -391,6 +451,9 @@ class PlanDashboard:
             self._write_locked(force=phase == "delta" and active.get("deltas") == 1)
 
     def post(self, event: dict) -> None:
+        sid = str(event.get("session_id") or "")
+        if _is_tombstoned(self._data_key, sid):
+            return
         model = str(event.get("model") or event.get("response_model") or "unknown")
         base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
@@ -449,6 +512,9 @@ class PlanDashboard:
             self._write_locked(force=True)
 
     def error(self, event: dict) -> None:
+        sid = str(event.get("session_id") or "")
+        if _is_tombstoned(self._data_key, sid):
+            return
         model = str(event.get("model") or "unknown")
         base_url = _sanitize_base_url(event.get("base_url"))
         provider = str(event.get("provider") or "")
@@ -758,6 +824,42 @@ _session_owner: dict[str, str] = {}
 _last_key: Optional[str] = None
 _store_lock = threading.Lock()
 _config_get = lambda key, default=None: default  # noqa: E731
+_generation: dict[str, int] = {}
+_tombstones: dict[str, set[str]] = {}
+_TOMBSTONE_LIMIT = 512
+
+
+def invalidate_loaded_state(root: Path, *, session_id: Optional[str] = None) -> None:
+    """Drop loaded writers for one profile and bump its generation.
+
+    A writer whose generation falls behind discards its in-memory state and
+    reloads from disk, so a delete/clear cannot be undone by a stale writer.
+    ``session_id`` is tombstoned: late writes carrying it are ignored even
+    when history/plan collection is disabled."""
+    global _last_key
+    key = str(Path(root))
+    with _store_lock:
+        _generation[key] = _generation.get(key, 0) + 1
+        sid = str(session_id or "")
+        if sid:
+            tomb = _tombstones.setdefault(key, set())
+            tomb.add(sid)
+            while len(tomb) > _TOMBSTONE_LIMIT:
+                tomb.pop()
+        for store_key in [k for k in _stores if k == key or k.startswith(key + os.sep)]:
+            _stores.pop(store_key, None)
+        _store_order[:] = [k for k in _store_order if k in _stores]
+        for owner in [s for s, k in _session_owner.items() if k not in _stores]:
+            _session_owner.pop(owner, None)
+        if _last_key not in _stores:
+            _last_key = None
+
+
+def _is_tombstoned(data_key: str, session_id: str) -> bool:
+    if not session_id:
+        return False
+    with _store_lock:
+        return session_id in _tombstones.get(data_key, ())
 
 
 def configure(ctx: Any) -> None:
@@ -841,6 +943,12 @@ def _scrub_state_file(path: Path, session_id: Optional[str]) -> None:
         pass
 
 
+def _bump_generation(root: Path) -> None:
+    key = str(Path(root))
+    with _store_lock:
+        _generation[key] = _generation.get(key, 0) + 1
+
+
 def forget_sessions_everywhere(root: Path, session_id: str) -> None:
     """Drop one session's records from every writer's state file under a profile's
     data dir (state-*.json plus archive.json), so deleted sessions leave nothing."""
@@ -855,6 +963,7 @@ def forget_sessions_everywhere(root: Path, session_id: str) -> None:
     archive = folder / "archive.json"
     if archive.exists():
         _scrub_state_file(archive, sid)
+    _bump_generation(root)
 
 
 def wipe_plan_dashboard(root: Path) -> None:
@@ -863,6 +972,7 @@ def wipe_plan_dashboard(root: Path) -> None:
     folder = Path(root) / "plan-dashboard"
     if folder.is_dir():
         shutil.rmtree(folder, ignore_errors=True)
+    _bump_generation(root)
 
 
 def on_pre_api(**event: Any) -> None:
@@ -934,4 +1044,6 @@ def _reset_for_tests() -> None:
         _store_order.clear()
         _session_owner.clear()
         _last_key = None
+        _generation.clear()
+        _tombstones.clear()
         _config_get = lambda key, default=None: default  # noqa: E731

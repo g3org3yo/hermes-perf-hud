@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -344,6 +345,39 @@ class PlanDashboardDeletionTests(unittest.TestCase):
         result = rt.clear_history()
         self.assertTrue(result["cleared"])
         self.assertFalse(folder.exists())
+
+    def test_interleaved_profiles_delete_only_touches_own_profile(self):
+        other = Path(self._tmp.name) / "profile-b"
+        other.mkdir(parents=True, exist_ok=True)
+        rt.configure(FakeCtx(other))
+        folder_a = self._seed_plan_dashboard("s-a")
+        folder_b = other / "plan-dashboard"
+        folder_b.mkdir(parents=True, exist_ok=True)
+        (folder_b / "state-777.json").write_text(json.dumps({
+            "routes": {"r": {"history": [{"session_id": "s-b", "model": "m"}],
+                             "last": {"session_id": "s-b"}}},
+            "active": {},
+        }), encoding="utf-8")
+        rt.on_session_delete(session_id="s-a", reason="user")
+        self.assertNotIn("s-a", (folder_a / "state-999.json").read_text(encoding="utf-8"))
+        self.assertIn("s-b", (folder_b / "state-777.json").read_text(encoding="utf-8"))
+
+    def test_unscoped_delete_event_changes_nothing(self):
+        folder = self._seed_plan_dashboard("s-keep")
+        rt.on_session_delete(reason="unscoped")  # no session_id at all
+        self.assertIn("s-keep", (folder / "state-999.json").read_text(encoding="utf-8"))
+
+    def test_write_after_delete_does_not_resurrect_session(self):
+        plans = rt._sibling("plan_dashboard")
+        store = plans.PlanDashboard(self.data_dir, pid=4242)
+        item = {"session_id": "s-live", "turn_id": "t1", "api_request_id": "r1",
+                "model": "m", "provider": "p", "base_url": "https://api.example.com/v1"}
+        store.pre(item)
+        rt.on_session_delete(session_id="s-live", reason="user")
+        store.post({**item, "ended_at": time.time()})  # stale writer fires late
+        blob = "".join(p.read_text(encoding="utf-8")
+                       for p in (self.data_dir / "plan-dashboard").glob("state-*.json"))
+        self.assertNotIn("s-live", blob)
 
 
 if __name__ == "__main__":

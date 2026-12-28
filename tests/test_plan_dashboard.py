@@ -352,5 +352,78 @@ class PrivacyAndIsolationTests(unittest.TestCase):
         self.assertFalse((root / "plan-dashboard").exists())
 
 
+class UrlSanitizationTests(unittest.TestCase):
+    """v1.1.3: strict base-URL validation (userinfo, IPv6, malformed hosts)."""
+
+    def test_schemeless_urls_get_http_and_lose_query(self):
+        self.assertEqual(pd._sanitize_base_url("api.example.com/v1"), "http://api.example.com/v1")
+        self.assertEqual(pd._sanitize_base_url("api.example.com/v1?key=sk-secret"),
+                         "http://api.example.com/v1")
+
+    def test_userinfo_is_rejected_when_scheme_less(self):
+        self.assertEqual(pd._sanitize_base_url("user:pass@api.example.com/v1"), "")
+
+    def test_userinfo_is_stripped_when_scheme_present(self):
+        self.assertEqual(
+            pd._sanitize_base_url("https://user:pass@api.example.com/v1?api_key=sk-secret"),
+            "https://api.example.com/v1")
+
+    def test_ipv6_hosts_keep_brackets_and_port(self):
+        self.assertEqual(pd._sanitize_base_url("http://[::1]:9000/v1"), "http://[::1]:9000/v1")
+        self.assertEqual(pd._sanitize_base_url("http://[2001:db8::1]/path"),
+                         "http://[2001:db8::1]/path")
+
+    def test_malformed_urls_are_rejected(self):
+        for bad in ("http://[::1", "http://host:99999/v1", "ftp://files.example.com/x",
+                    "not a url", "http:///v1", "http://-bad-.example.com/v1"):
+            with self.subTest(url=bad):
+                self.assertEqual(pd._sanitize_base_url(bad), "")
+
+    def test_plain_hosts_and_ips_survive(self):
+        self.assertEqual(pd._sanitize_base_url("http://127.0.0.1:8000/v1"),
+                         "http://127.0.0.1:8000/v1")
+        self.assertEqual(pd._sanitize_base_url("https://api.deepseek.com/v1"),
+                         "https://api.deepseek.com/v1")
+
+
+class TombstoneTests(unittest.TestCase):
+    """Writes after delete/clear must not resurrect the deleted session."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        pd._reset_for_tests()
+
+    def test_deleted_session_cannot_be_resurrected_by_late_writer(self):
+        first = pd.PlanDashboard(self.root, pid=501)
+        item = event(session_id="s-dead", api_request_id="r-dead")
+        first.pre(item)
+        first.post(item)
+        pd.invalidate_loaded_state(self.root, session_id="s-dead")
+        second = pd.PlanDashboard(self.root, pid=502)  # stale writer reloads
+        second.pre(event(session_id="s-other", api_request_id="r-other"))
+        second.pre(event(session_id="s-dead", api_request_id="r-dead-2"))
+        second.post(event(session_id="s-dead", api_request_id="r-dead-3", ended_at=time.time()))
+        blob = (self.root / "plan-dashboard" / "state-502.json").read_text(encoding="utf-8")
+        self.assertIn("s-other", blob)
+        self.assertNotIn("s-dead", blob)
+
+    def test_wipe_tombstone_drops_old_records_keeps_new(self):
+        old = pd.PlanDashboard(self.root, pid=601)
+        stale = event(session_id="s-old", started_at=1000.0, ended_at=1001.0)
+        old.pre(stale)
+        old.post(stale)
+        pd.invalidate_loaded_state(self.root)  # clear-history style wipe
+        now = time.time()
+        fresh = pd.PlanDashboard(self.root, pid=602)
+        item = event(session_id="s-new", started_at=now, ended_at=now + 1)
+        fresh.pre(item)
+        fresh.post(item)
+        blob = (self.root / "plan-dashboard" / "state-602.json").read_text(encoding="utf-8")
+        self.assertIn("s-new", blob)
+        self.assertNotIn("s-old", blob)
+
+
 if __name__ == "__main__":
     unittest.main()

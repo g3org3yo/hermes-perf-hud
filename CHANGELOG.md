@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] — 2026-12-28
+
+### Fixed
+- **Strict base-URL validation**: scheme-less URLs are only accepted when they
+  parse as valid http(s); userinfo (`user:pass@`) is rejected scheme-less and
+  stripped with an explicit scheme; IPv6 literals keep their brackets and port;
+  malformed hosts/ports are rejected instead of sliced.
+- **Profile-bound invalidation**: session delete and Clear history now invalidate
+  loaded plan-dashboard state under the store lock regardless of
+  `history_enabled`, with a generation counter and per-session tombstones so a
+  stale writer cannot resurrect deleted records (in-process; cross-process
+  writers remain covered by the on-disk scrub).
+- **Polling hardening**: the standalone dashboard clamps its poll interval to a
+  1 s minimum; the desktop bridge pauses while the window is hidden and resumes
+  on visibility change.
+- `status()` now reports the actual plugin version (was stuck at 1.1.2).
+
 ## [1.1.3] — 2026-12-25
 
 ### Fixed

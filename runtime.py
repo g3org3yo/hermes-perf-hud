@@ -236,9 +236,12 @@ def on_session_delete(**event: Any) -> None:
             store.delete(session_id)
     # Plan Dashboard keeps its own records (session ids and titles) under
     # <data dir>/plan-dashboard; deleted sessions must leave nothing behind there.
+    # Invalidation runs regardless of history_enabled so a stale writer cannot
+    # resurrect the session afterwards.
     plans = _sibling("plan_dashboard")
     for data_dir in _known_dirs:
         plans.forget_sessions_everywhere(data_dir, session_id)
+        plans.invalidate_loaded_state(data_dir, session_id=session_id)
 
 
 def _after_change(session_id: str) -> None:
@@ -348,6 +351,7 @@ def clear_history() -> dict[str, Any]:
     plans = _sibling("plan_dashboard")
     for data_dir in _known_dirs:
         plans.wipe_plan_dashboard(data_dir)
+        plans.invalidate_loaded_state(data_dir)
     ok = any(results) if results else False
     return {"cleared": ok, **(store().stats() if _store is not None else {})}
 
@@ -365,7 +369,7 @@ def status() -> dict[str, Any]:
         calls = sum(agg.llm_calls for agg in _aggregates.values())
     return {
         "plugin": PLUGIN_ID,
-        "version": "1.1.2",
+        "version": "1.1.4",
         "sessions_tracked": active,
         "llm_calls_tracked": calls,
         "broadcasts_sent": _broadcasts,

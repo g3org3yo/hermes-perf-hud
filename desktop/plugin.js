@@ -40,6 +40,8 @@ const EVENT = `plugin.${ID}.stats.update`
 const AGENT_STEPS_NOTE = '*Equivalent to LLM calls in the current Hermes telemetry API.'
 const PLAN_PATH = '/perf-hud/plans'
 const PLAN_BRIDGE_TYPE = 'perf-hud:plan-dashboard'
+// Minimum polling interval for the plan dashboard bridge (ms); clamped below.
+const POLL_INTERVAL_MS = 1000
 
 let rest = null
 
@@ -438,7 +440,15 @@ function PlanDashboardPage() {
     if (!source || disabled) return undefined
     let live = true
     let timer = null
+    // Clamp so a misconfigured poll interval can never drive the loop to 0/negative.
+    const interval = Math.max(1000, Number(POLL_INTERVAL_MS) || 1000)
     const poll = async () => {
+      if (!live) return
+      // Pause while the tab is hidden; resume on visibility (normal tab switching works).
+      if (document.hidden) {
+        timer = window.setTimeout(poll, interval)
+        return
+      }
       let message
       try {
         const res = await call('/plan-dashboard')
@@ -450,12 +460,19 @@ function PlanDashboardPage() {
       // The sandboxed frame has an opaque origin. Only the allow-listed
       // dashboard snapshot crosses this boundary; authentication stays in ctx.rest.
       sendMessage(message)
-      if (live) timer = window.setTimeout(poll, 1000)
+      if (live) timer = window.setTimeout(poll, interval)
     }
     void poll()
+    const onVisibility = () => {
+      if (!live) return
+      window.clearTimeout(timer)
+      timer = window.setTimeout(poll, document.hidden ? interval : 0)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
       live = false
       window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [source, disabled, sendMessage])
 

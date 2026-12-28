@@ -55,8 +55,10 @@ if(bridged){
   });
 }else{
   $("refresh").addEventListener("click",load);
-  load();timer=setInterval(load,1000);
-  document.addEventListener("visibilitychange",()=>{if(document.hidden){clearInterval(timer);timer=null;}else if(!timer){load();timer=setInterval(load,1000);}});
+  // Poll only while visible; clamp so a bad ?poll= can never drive the timer to 0.
+  const pollMs=Math.max(1000,Number(query.get("poll"))||1000);
+  load();timer=setInterval(load,pollMs);
+  document.addEventListener("visibilitychange",()=>{if(document.hidden){clearInterval(timer);timer=null;}else if(!timer){load();timer=setInterval(load,pollMs);}});
 }
 })();
 </script></body></html>
